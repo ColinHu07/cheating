@@ -1,0 +1,14 @@
+{
+  "name": "InboxLens Glasses",
+  "short_name": "InboxLens",
+  "entry": "/webapp",
+  "display": {
+    "width": 600,
+    "height": 600,
+    "type": "fixed"
+  },
+  "input": {
+    "keyboardFallback": true,
+    "gestures": ["up", "down", "left", "right", "select", "hold"]
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "name": "InboxLens",
+  "short_name": "InboxLens",
+  "description": "Glasses-first email triage and draft replies.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f7f5ef",
+  "theme_color": "#184b45",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

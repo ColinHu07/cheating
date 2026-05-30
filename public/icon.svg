@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="InboxLens icon">
+  <rect width="128" height="128" rx="24" fill="#184b45"/>
+  <path d="M27 50h26c9 0 16 7 16 16v3c0 9-7 16-16 16H39c-9 0-16-7-16-16V54c0-2 2-4 4-4Z" fill="#f7f5ef"/>
+  <path d="M75 50h26c2 0 4 2 4 4v15c0 9-7 16-16 16H75c-9 0-16-7-16-16v-3c0-9 7-16 16-16Z" fill="#f7f5ef"/>
+  <path d="M54 64h20" stroke="#f7f5ef" stroke-width="8" stroke-linecap="round"/>
+  <circle cx="46" cy="67" r="9" fill="#e66f51"/>
+  <circle cx="83" cy="67" r="9" fill="#e9b44c"/>
+</svg>
