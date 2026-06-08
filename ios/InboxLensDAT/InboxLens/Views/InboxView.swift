@@ -6,578 +6,375 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//
-// InboxView.swift
-//
-// Phone-side control surface for InboxLens. The glasses receive compact
-// decision cards; the phone keeps richer queue, draft, and safety controls.
-//
-
-import Observation
 import SwiftUI
 
-// MARK: - Models
-
-enum EmailUrgency: String, Sendable {
-  case low
-  case medium
-  case high
-
-  var color: Color {
-    switch self {
-    case .low:
-      return .green
-    case .medium:
-      return .orange
-    case .high:
-      return .red
-    }
-  }
-
-  var label: String {
-    switch self {
-    case .low:
-      return "Low"
-    case .medium:
-      return "Medium"
-    case .high:
-      return "High"
-    }
-  }
-}
-
-enum EmailStatus: String, Sendable {
-  case active
-  case later
-  case ignored
-  case drafted
-}
-
-struct FollowUpItem: Identifiable, Hashable, Sendable {
-  let id: String
-  let label: String
-  let due: String
-}
-
-struct DraftWarning: Identifiable, Hashable, Sendable {
-  let id: String
-  let message: String
-}
-
-struct DraftPreview: Identifiable, Hashable, Sendable {
-  let id: String
-  let subject: String
-  let body: String
-  let warnings: [DraftWarning]
-}
-
-enum DraftRefinement {
-  case warmer
-  case shorter
-}
-
-struct InboxEmail: Identifiable, Hashable, Sendable {
-  let id: String
-  let senderName: String
-  let senderEmail: String
-  let subject: String
-  let relationship: String
-  let intent: String
-  let ask: String
-  let deadline: String
-  let urgency: EmailUrgency
-  let summary: String
-  let threadSummary: String
-  let suggestedAction: String
-  let actionItems: [String]
-  let followUps: [FollowUpItem]
-  let hasAttachments: Bool
-  let externalRecipientCount: Int
-  let receivedAt: String
-  var status: EmailStatus
-
-  var statusLabel: String {
-    switch status {
-    case .active:
-      return receivedAt
-    case .later:
-      return "later"
-    case .ignored:
-      return "ignored"
-    case .drafted:
-      return "drafted"
-    }
-  }
-}
-
-@Observable
-@MainActor
-final class InboxLensStore {
-  var emails: [InboxEmail]
-  var selectedEmailID: String?
-  var replyInstruction: String = "Acknowledge this and say I will follow up soon."
-  var selectedTone: String = "Warm"
-  var draftByEmailID: [String: DraftPreview] = [:]
-  var latestDraft: DraftPreview?
-
-  let availabilitySummary = "I am free Tuesday after 2 PM or Wednesday morning."
-
-  init() {
-    self.emails = InboxLensStore.mockEmails
-    self.selectedEmailID = self.emails.first?.id
-  }
-
-  init(emails: [InboxEmail]) {
-    self.emails = emails
-    self.selectedEmailID = emails.first?.id
-  }
-
-  var visibleEmails: [InboxEmail] {
-    emails.filter { $0.status != .ignored }
-  }
-
-  var selectedEmail: InboxEmail? {
-    if let selectedEmailID, let email = emails.first(where: { $0.id == selectedEmailID }) {
-      return email
-    }
-    return visibleEmails.first
-  }
-
-  var selectedDraft: DraftPreview? {
-    guard let selectedEmail else { return nil }
-    return draftByEmailID[selectedEmail.id]
-  }
-
-  var followUps: [FollowUpItem] {
-    emails.flatMap(\.followUps)
-  }
-
-  func select(_ email: InboxEmail) {
-    selectedEmailID = email.id
-    replyInstruction = defaultInstruction(for: email)
-  }
-
-  func selectNext(after email: InboxEmail) -> InboxEmail? {
-    let queue = visibleEmails
-    guard !queue.isEmpty else {
-      selectedEmailID = nil
-      return nil
-    }
-
-    guard let index = queue.firstIndex(where: { $0.id == email.id }) else {
-      selectedEmailID = queue.first?.id
-      return queue.first
-    }
-
-    let nextIndex = min(index + 1, queue.count - 1)
-    let next = queue[nextIndex]
-    selectedEmailID = next.id
-    replyInstruction = defaultInstruction(for: next)
-    return next
-  }
-
-  func markLater(_ email: InboxEmail) {
-    update(email) { $0.status = .later }
-  }
-
-  func markIgnored(_ email: InboxEmail) {
-    update(email) { $0.status = .ignored }
-  }
-
-  func generateDraft(for email: InboxEmail) -> DraftPreview {
-    let body = draftBody(for: email, instruction: replyInstruction)
-    let draft = DraftPreview(
-      id: "draft-\(email.id)",
-      subject: replySubject(email.subject),
-      body: body,
-      warnings: safetyWarnings(for: email, draftBody: body)
-    )
-    draftByEmailID[email.id] = draft
-    latestDraft = draft
-    return draft
-  }
-
-  func refineDraft(
-    _ draft: DraftPreview,
-    for email: InboxEmail,
-    refinement: DraftRefinement
-  ) -> DraftPreview {
-    let body: String
-    switch refinement {
-    case .warmer:
-      body = draft.body.replacingOccurrences(
-        of: "\n\n",
-        with: "\n\nReally appreciate you sending this over. ",
-        options: [],
-        range: draft.body.range(of: "\n\n")
-      )
-    case .shorter:
-      body = draft.body
-        .split(separator: "\n")
-        .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
-        .prefix(4)
-        .joined(separator: "\n")
-    }
-
-    let revised = DraftPreview(
-      id: draft.id,
-      subject: draft.subject,
-      body: body,
-      warnings: safetyWarnings(for: email, draftBody: body)
-    )
-    draftByEmailID[email.id] = revised
-    latestDraft = revised
-    return revised
-  }
-
-  func saveDraft(_ draft: DraftPreview, for email: InboxEmail) {
-    draftByEmailID[email.id] = draft
-    latestDraft = draft
-    update(email) { $0.status = .drafted }
-  }
-
-  private func update(_ email: InboxEmail, mutate: (inout InboxEmail) -> Void) {
-    guard let index = emails.firstIndex(where: { $0.id == email.id }) else { return }
-    mutate(&emails[index])
-  }
-
-  private func draftBody(for email: InboxEmail, instruction: String) -> String {
-    let firstName = email.senderName.split(separator: " ").first.map(String.init) ?? email.senderName
-    var cleaned = instruction
-      .replacingOccurrences(of: "Acknowledge this and say ", with: "Thanks for sending this over. ")
-      .replacingOccurrences(of: "Tell them ", with: "")
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-
-    if cleaned.isEmpty || cleaned.localizedCaseInsensitiveContains("no reply needed") {
-      cleaned = "Thanks for the update."
-    }
-
-    if isScheduling(email: email, instruction: instruction) {
-      cleaned = "Happy to find a time that works. \(availabilitySummary)"
-    }
-
-    if !cleaned.hasSuffix(".") && !cleaned.hasSuffix("!") && !cleaned.hasSuffix("?") {
-      cleaned.append(".")
-    }
-
-    let closer = selectedTone == "Professional" ? "Best," : "Thanks,"
-    return "Hey \(firstName),\n\n\(cleaned)\n\n\(closer)"
-  }
-
-  private func safetyWarnings(for email: InboxEmail, draftBody: String) -> [DraftWarning] {
-    let text = draftBody.lowercased()
-    var warnings: [DraftWarning] = []
-
-    if text.contains("attach") && !email.hasAttachments {
-      warnings.append(DraftWarning(id: "attachment", message: "You mentioned an attachment, but no file is attached."))
-    }
-
-    if email.externalRecipientCount > 1 && (text.contains("pricing") || text.contains("contract")) {
-      warnings.append(DraftWarning(id: "recipient", message: "This includes sensitive context and multiple external recipients."))
-    }
-
-    if (text.contains("i will") || text.contains("i'll")) &&
-      (text.contains("today") || text.contains("tomorrow") || text.contains("friday")) {
-      warnings.append(DraftWarning(id: "commitment", message: "This draft creates a time-bound commitment."))
-    }
-
-    if isScheduling(email: email, instruction: email.ask) && !text.contains("free") {
-      warnings.append(DraftWarning(id: "availability", message: "This may not answer the scheduling question."))
-    }
-
-    return warnings
-  }
-
-  private func replySubject(_ subject: String) -> String {
-    subject.lowercased().hasPrefix("re:") ? subject : "Re: \(subject)"
-  }
-
-  private func defaultInstruction(for email: InboxEmail) -> String {
-    isScheduling(email: email, instruction: email.ask)
-      ? "Share my availability and ask what works best."
-      : "Acknowledge this and say I will follow up soon."
-  }
-
-  private func isScheduling(email: InboxEmail, instruction: String) -> Bool {
-    let text = "\(email.intent) \(email.ask) \(instruction)".lowercased()
-    return text.contains("meet") ||
-      text.contains("schedule") ||
-      text.contains("available") ||
-      text.contains("availability") ||
-      text.contains("calendar") ||
-      text.contains("free")
-  }
-
-  nonisolated static let mockEmails: [InboxEmail] = [
-    InboxEmail(
-      id: "maya-proposal",
-      senderName: "Maya Chen",
-      senderEmail: "maya@northstar.studio",
-      subject: "Proposal feedback",
-      relationship: "Client / proposal thread",
-      intent: "Needs feedback",
-      ask: "Review the pricing section and comment on whether the enterprise tier is too expensive.",
-      deadline: "Friday",
-      urgency: .high,
-      summary: "Maya wants comments on the pricing section before Friday.",
-      threadSummary: "Three-email thread. Maya sent proposal v2, you asked for clearer pricing, and she now wants final feedback.",
-      suggestedAction: "Reply now or save pricing review for deep work.",
-      actionItems: ["Review enterprise pricing", "Send notes before Friday"],
-      followUps: [
-        FollowUpItem(id: "maya-pricing", label: "Send proposal pricing notes", due: "Friday")
-      ],
-      hasAttachments: true,
-      externalRecipientCount: 1,
-      receivedAt: "4:08 PM",
-      status: .active
-    ),
-    InboxEmail(
-      id: "dan-meeting",
-      senderName: "Dan Rivera",
-      senderEmail: "dan@harbor.vc",
-      subject: "Can we meet next week?",
-      relationship: "Investor / warm intro",
-      intent: "Scheduling request",
-      ask: "Share availability for Tuesday or Wednesday and include latest traction notes.",
-      deadline: "Next week",
-      urgency: .medium,
-      summary: "Dan wants to meet next week and asks for time options plus traction notes.",
-      threadSummary: "Dan is interested in the project and is asking for a short catch-up with updated traction context.",
-      suggestedAction: "Use a calendar-aware reply with two time windows.",
-      actionItems: ["Offer meeting windows", "Mention traction notes"],
-      followUps: [
-        FollowUpItem(id: "dan-calendar", label: "Send Tuesday or Wednesday availability", due: "Next week")
-      ],
-      hasAttachments: false,
-      externalRecipientCount: 2,
-      receivedAt: "3:09 PM",
-      status: .active
-    ),
-    InboxEmail(
-      id: "product-briefing",
-      senderName: "Product Briefing",
-      senderEmail: "digest@productbriefing.example",
-      subject: "This week in AI interfaces",
-      relationship: "Newsletter",
-      intent: "FYI",
-      ask: "No action needed.",
-      deadline: "None",
-      urgency: .low,
-      summary: "Newsletter with links about AI interfaces and wearable UX.",
-      threadSummary: "Single newsletter. It contains useful context but no required response.",
-      suggestedAction: "Ignore or save for later.",
-      actionItems: [],
-      followUps: [],
-      hasAttachments: false,
-      externalRecipientCount: 1,
-      receivedAt: "12:30 PM",
-      status: .active
-    ),
-  ]
-}
-
-// MARK: - Inbox View
-
-struct InboxView: View {
-  @Bindable var store: InboxLensStore
-  var displayViewModel: DisplayViewModel
+struct SolverView: View {
+  @Bindable var solver: SolverViewModel
+  @State private var isFramingPreviewPresented = false
 
   var body: some View {
     List {
       heroSection
-      queueSection
-      if let email = store.selectedEmail {
-        decisionSection(email)
-        replySection(email)
-        followUpSection
-      }
+      backendSection
+      sessionSection
+      previewSection
+      resultSection
     }
-    .navigationTitle("InboxLens")
+    .navigationTitle("Question Solver")
     .toolbar {
       ToolbarItem(placement: .topBarTrailing) {
         SwiftUI.Button {
-          Task { await displayViewModel.sendCurrentTriage() }
+          Task { await solver.startSolverSession() }
         } label: {
           Image(systemName: "eyeglasses")
         }
-        .disabled(store.selectedEmail == nil)
       }
+    }
+    .fullScreenCover(isPresented: $isFramingPreviewPresented) {
+      FramingPreviewView(solver: solver)
     }
   }
 
   private var heroSection: some View {
     Section {
       VStack(alignment: .leading, spacing: 10) {
-        Label("Glasses-first email decisions", systemImage: "eyeglasses")
+        Label("Study helper for Meta glasses", systemImage: "sparkles")
           .font(.headline)
-        Text("Triage unread email into asks, deadlines, drafts, and follow-ups without turning the glasses into a full inbox.")
+        Text("Frame a full question, pinch capture, and Gemini returns tiny Answer, Why, and Steps cards.")
           .font(.subheadline)
           .foregroundStyle(.secondary)
+        Text("Do not use this where AI help or photography is prohibited.")
+          .font(.footnote.weight(.semibold))
+          .foregroundStyle(.orange)
       }
       .padding(.vertical, 6)
     }
   }
 
-  private var queueSection: some View {
-    Section("Unread queue") {
-      ForEach(store.emails) { email in
-        SwiftUI.Button {
-          store.select(email)
-        } label: {
-          HStack(spacing: 12) {
-            Circle()
-              .fill(email.urgency.color)
-              .frame(width: 10, height: 10)
+  private var backendSection: some View {
+    Section("Local backend") {
+      TextField(
+        "http://192.168.1.110:3000",
+        text: Binding(
+          get: { solver.backendURLString },
+          set: { solver.updateBackendURL($0) }
+        )
+      )
+      .textInputAutocapitalization(.never)
+      .autocorrectionDisabled()
+      .keyboardType(.URL)
 
-            VStack(alignment: .leading, spacing: 3) {
-              Text(email.senderName)
-                .font(.headline)
-                .foregroundStyle(.primary)
-              Text(email.subject)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
-            Text(email.statusLabel)
-              .font(.caption.weight(.semibold))
-              .foregroundStyle(email.status == .active ? .secondary : .green)
-          }
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .listRowBackground(store.selectedEmail?.id == email.id ? Color.inboxLensSoft : nil)
-      }
+      Text("Run `npm run dev` on your Mac. Use the Network URL shown by Next.js, not localhost.")
+        .font(.caption)
+        .foregroundStyle(.secondary)
     }
   }
 
-  private func decisionSection(_ email: InboxEmail) -> some View {
-    Section("Decision card") {
-      VStack(alignment: .leading, spacing: 12) {
-        Label(email.relationship, systemImage: "person.text.rectangle")
-          .font(.subheadline.weight(.semibold))
-          .foregroundStyle(.secondary)
-
-        Text(email.ask)
-          .font(.title3.weight(.semibold))
-
-        HStack {
-          metric("Intent", email.intent)
-          metric("Deadline", email.deadline)
-          metric("Urgency", email.urgency.label)
-        }
-
-        Text(email.suggestedAction)
-          .font(.subheadline)
-          .foregroundStyle(.secondary)
-
-        HStack {
-          SwiftUI.Button("Send to Glasses") {
-            Task { await displayViewModel.sendTriage(email) }
-          }
-          .buttonStyle(.borderedProminent)
-
-          SwiftUI.Button("Summary") {
-            Task { await displayViewModel.sendSummary(email) }
-          }
-          .buttonStyle(.bordered)
-        }
+  private var sessionSection: some View {
+    Section("Glasses capture") {
+      HStack {
+        statusPill(solver.phase.label, color: phaseColor)
+        Spacer()
+        statusPill(solver.isStreaming ? "Camera ready" : "Camera waiting", color: solver.isStreaming ? .green : .orange)
       }
-      .padding(.vertical, 6)
-    }
-  }
-
-  private func replySection(_ email: InboxEmail) -> some View {
-    Section("Reply draft") {
-      Picker("Tone", selection: $store.selectedTone) {
-        Text("Warm").tag("Warm")
-        Text("Concise").tag("Concise")
-        Text("Professional").tag("Professional")
-      }
-      .pickerStyle(.segmented)
-
-      TextEditor(text: $store.replyInstruction)
-        .frame(minHeight: 90)
 
       HStack {
         SwiftUI.Button {
-          let draft = store.generateDraft(for: email)
-          Task { await displayViewModel.sendDraftPreview(email: email, draft: draft) }
+          Task { await solver.startSolverSession() }
         } label: {
-          Label("Draft", systemImage: "arrowshape.turn.up.left")
+          Label("Start glasses", systemImage: "eyeglasses")
         }
         .buttonStyle(.borderedProminent)
 
-        if let draft = store.selectedDraft {
-          SwiftUI.Button {
-            store.saveDraft(draft, for: email)
-            Task { await displayViewModel.sendDraftPreview(email: email, draft: draft) }
-          } label: {
-            Label("Save only", systemImage: "tray.and.arrow.down")
+        SwiftUI.Button {
+          Task {
+            if !solver.isStreaming {
+              await solver.startSolverSession()
+            }
+            isFramingPreviewPresented = true
           }
-          .buttonStyle(.bordered)
+        } label: {
+          Label("Frame", systemImage: "viewfinder")
         }
+        .buttonStyle(.bordered)
+        .disabled(solver.phase == .connecting || solver.phase == .capturing || solver.phase == .uploading)
       }
 
-      if let draft = store.selectedDraft {
-        VStack(alignment: .leading, spacing: 8) {
-          Text(draft.body)
-            .font(.body)
-          if draft.warnings.isEmpty {
-            Label("No draft warnings", systemImage: "checkmark.shield")
-              .foregroundStyle(.green)
-          } else {
-            ForEach(draft.warnings) { warning in
-              Label(warning.message, systemImage: "exclamationmark.triangle")
-                .foregroundStyle(.orange)
-            }
-          }
-        }
-        .padding(.vertical, 6)
+      SwiftUI.Button {
+        Task { await solver.captureFromGlasses() }
+      } label: {
+        Label(solver.hasResult ? "Quick retake" : "Quick capture", systemImage: "camera")
+      }
+      .buttonStyle(.bordered)
+      .disabled(solver.phase == .connecting || solver.phase == .capturing || solver.phase == .uploading)
+
+      if solver.isCapturingPhoto {
+        Label("Capturing photo from glasses...", systemImage: "camera.viewfinder")
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+      }
+
+      if solver.isSending {
+        Label("Updating glasses display...", systemImage: "rectangle.on.rectangle")
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
       }
     }
   }
 
-  private var followUpSection: some View {
-    Section("Follow-ups") {
-      if store.followUps.isEmpty {
-        Text("No follow-ups to track.")
-          .foregroundStyle(.secondary)
-      } else {
-        ForEach(store.followUps) { item in
-          HStack {
-            Text(item.label)
-            Spacer()
-            Text(item.due)
+  @ViewBuilder
+  private var previewSection: some View {
+    if let image = solver.lastCapturedImage ?? solver.currentVideoFrame {
+      Section(solver.lastCapturedImage == nil ? "Live frame" : "Last capture") {
+        Image(uiImage: image)
+          .resizable()
+          .scaledToFit()
+          .clipShape(RoundedRectangle(cornerRadius: 10))
+          .overlay {
+            RoundedRectangle(cornerRadius: 10)
+              .stroke(.quaternary)
+          }
+      }
+    }
+  }
+
+  private var resultSection: some View {
+    Section("Result") {
+      if let response = solver.latestResponse {
+        if let question = response.question, !question.text.isEmpty {
+          VStack(alignment: .leading, spacing: 6) {
+            Text("Question")
+              .font(.caption.weight(.semibold))
+              .foregroundStyle(.secondary)
+            Text(question.text)
+              .font(.body)
+            Text("\(question.subject) - \(question.problemType) - \(Int(question.confidence * 100))%")
+              .font(.caption)
               .foregroundStyle(.secondary)
           }
+          .padding(.vertical, 4)
         }
 
-        SwiftUI.Button {
-          Task { await displayViewModel.sendFollowUps() }
-        } label: {
-          Label("Send follow-ups to Glasses", systemImage: "calendar.badge.clock")
+        ForEach(Array(response.displayCards.enumerated()), id: \.element.id) { index, card in
+          Button {
+            Task { await solver.showCard(at: index) }
+          } label: {
+            VStack(alignment: .leading, spacing: 6) {
+              Text(card.title)
+                .font(.headline)
+                .foregroundStyle(.primary)
+              Text(card.body)
+                .font(.body)
+                .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+          }
+          .buttonStyle(.plain)
         }
+
+        HStack {
+          SwiftUI.Button("Previous") {
+            Task { await solver.showPreviousCard() }
+          }
+          .buttonStyle(.bordered)
+          .disabled(solver.displayCards.count < 2)
+
+          SwiftUI.Button("Next") {
+            Task { await solver.showNextCard() }
+          }
+          .buttonStyle(.bordered)
+          .disabled(solver.displayCards.count < 2)
+
+          SwiftUI.Button("Retake") {
+            Task { await solver.retake() }
+          }
+          .buttonStyle(.borderedProminent)
+        }
+      } else {
+        Text("No question solved yet. Start the glasses session, frame the question, then capture.")
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
       }
     }
   }
 
-  private func metric(_ label: String, _ value: String) -> some View {
-    VStack(alignment: .leading, spacing: 4) {
-      Text(label.uppercased())
-        .font(.caption2.weight(.bold))
-        .foregroundStyle(.secondary)
-      Text(value)
-        .font(.subheadline.weight(.semibold))
-        .lineLimit(2)
+  private var phaseColor: Color {
+    switch solver.phase {
+    case .solved:
+      return .green
+    case .error, .blocked:
+      return .red
+    case .recaptureNeeded, .capturing, .uploading, .connecting:
+      return .orange
+    case .idle, .framing:
+      return .blue
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .padding(10)
-    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+  }
+
+  private func statusPill(_ text: String, color: Color) -> some View {
+    Text(text)
+      .font(.caption.weight(.semibold))
+      .foregroundStyle(color)
+      .padding(.horizontal, 10)
+      .padding(.vertical, 6)
+      .background(color.opacity(0.12), in: Capsule())
   }
 }
 
-private extension Color {
-  static let inboxLensSoft = Color(red: 0.86, green: 0.94, blue: 0.91)
+private struct FramingPreviewView: View {
+  @Bindable var solver: SolverViewModel
+  @Environment(\.dismiss) private var dismiss
+
+  private let zoomLevels: [Double] = [1, 2, 3]
+
+  var body: some View {
+    ZStack {
+      Color.black.ignoresSafeArea()
+
+      VStack(spacing: 0) {
+        topBar
+        livePreview
+        controls
+      }
+
+      if solver.isCapturingPhoto {
+        VStack(spacing: 12) {
+          ProgressView()
+            .tint(.white)
+          Text("Capturing")
+            .font(.headline)
+            .foregroundStyle(.white)
+        }
+        .padding(24)
+        .background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 16))
+      }
+    }
+    .task {
+      if !solver.isStreaming {
+        await solver.startSolverSession()
+      }
+    }
+  }
+
+  private var topBar: some View {
+    HStack {
+      Button {
+        dismiss()
+      } label: {
+        Image(systemName: "xmark")
+          .font(.headline)
+          .frame(width: 42, height: 42)
+          .background(.white.opacity(0.16), in: Circle())
+      }
+      .buttonStyle(.plain)
+      .foregroundStyle(.white)
+
+      Spacer()
+
+      Text(solver.isStreaming ? "Camera ready" : "Starting camera")
+        .font(.subheadline.weight(.semibold))
+        .foregroundStyle(.white)
+
+      Spacer()
+
+      Color.clear
+        .frame(width: 42, height: 42)
+    }
+    .padding(.horizontal, 18)
+    .padding(.top, 14)
+    .padding(.bottom, 10)
+  }
+
+  private var livePreview: some View {
+    GeometryReader { proxy in
+      ZStack {
+        if let image = solver.currentVideoFrame {
+          Image(uiImage: image)
+            .resizable()
+            .scaledToFit()
+            .scaleEffect(solver.previewZoom)
+            .frame(width: proxy.size.width, height: proxy.size.height)
+            .clipped()
+        } else {
+          VStack(spacing: 12) {
+            ProgressView()
+              .tint(.white)
+            Text("Waiting for glasses frame")
+              .font(.subheadline)
+              .foregroundStyle(.white.opacity(0.72))
+          }
+        }
+
+        ViewfinderOverlay()
+      }
+      .frame(width: proxy.size.width, height: proxy.size.height)
+      .clipped()
+    }
+  }
+
+  private var controls: some View {
+    VStack(spacing: 18) {
+      HStack(spacing: 10) {
+        ForEach(zoomLevels, id: \.self) { zoom in
+          Button {
+            solver.setPreviewZoom(zoom)
+          } label: {
+            Text("\(Int(zoom))x")
+              .font(.headline.weight(.semibold))
+              .foregroundStyle(solver.previewZoom == zoom ? .black : .white)
+              .frame(width: 58, height: 38)
+              .background(solver.previewZoom == zoom ? .white : .white.opacity(0.16), in: Capsule())
+          }
+          .buttonStyle(.plain)
+        }
+      }
+
+      Button {
+        Task {
+          await solver.captureFromGlasses()
+          dismiss()
+        }
+      } label: {
+        ZStack {
+          Circle()
+            .fill(.white)
+            .frame(width: 74, height: 74)
+          Circle()
+            .stroke(.black.opacity(0.82), lineWidth: 3)
+            .frame(width: 62, height: 62)
+        }
+      }
+      .buttonStyle(.plain)
+      .disabled(!solver.isStreaming || solver.isCapturingPhoto || solver.phase == .uploading)
+      .opacity((solver.isStreaming && !solver.isCapturingPhoto && solver.phase != .uploading) ? 1 : 0.44)
+    }
+    .padding(.top, 16)
+    .padding(.bottom, 34)
+    .frame(maxWidth: .infinity)
+    .background(.black)
+  }
+}
+
+private struct ViewfinderOverlay: View {
+  var body: some View {
+    RoundedRectangle(cornerRadius: 18)
+      .stroke(.white.opacity(0.46), lineWidth: 1.5)
+      .padding(22)
+      .overlay {
+        Crosshair()
+          .stroke(.white.opacity(0.24), lineWidth: 1)
+          .padding(22)
+      }
+  }
+}
+
+private struct Crosshair: Shape {
+  func path(in rect: CGRect) -> Path {
+    var path = Path()
+    path.move(to: CGPoint(x: rect.midX, y: rect.minY))
+    path.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
+    path.move(to: CGPoint(x: rect.minX, y: rect.midY))
+    path.addLine(to: CGPoint(x: rect.maxX, y: rect.midY))
+    return path
+  }
 }

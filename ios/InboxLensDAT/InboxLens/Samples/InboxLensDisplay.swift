@@ -6,158 +6,40 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//
-// InboxLensDisplay.swift
-//
-// Display-native InboxLens screens. These mirror the sample app's FlexBox
-// approach, but render email decisions instead of tutorial content.
-//
-
 import MWDATDisplay
 
-enum InboxLensDisplay {
-  static func triageCard(
-    email: InboxEmail,
-    onSummarize: @escaping @Sendable () -> Void,
-    onReply: @escaping @Sendable () -> Void,
-    onLater: @escaping @Sendable () -> Void,
-    onIgnore: @escaping @Sendable () -> Void,
-    onNext: @escaping @Sendable () -> Void
+enum SolverDisplay {
+  static func frameQuestion(
+    status: String,
+    zoom: Double,
+    onZoom1x: @escaping @Sendable () -> Void,
+    onZoom2x: @escaping @Sendable () -> Void,
+    onZoom3x: @escaping @Sendable () -> Void,
+    onCapture: @escaping @Sendable () -> Void
   ) -> FlexBox {
-    FlexBox(direction: .column, spacing: 12) {
-      FlexBox(direction: .column, spacing: 6) {
-        Text(email.senderName, style: .heading)
-        Text(email.relationship, style: .meta, color: .secondary)
-        Text(email.subject, style: .body)
-      }
-      .padding(24)
-      .background(.card)
+    let zoomLabel = "\(Int(zoom.rounded()))x"
 
-      FlexBox(direction: .column, spacing: 6) {
-        Text("What they want", style: .meta, color: .secondary)
-        Text(email.ask, style: .body)
-      }
-      .padding(24)
-      .background(.card)
-
-      FlexBox(direction: .row, spacing: 8, alignment: .center, crossAlignment: .center) {
-        fact(label: "Intent", value: email.intent)
-        fact(label: "Deadline", value: email.deadline)
-        fact(label: "Urgency", value: email.urgency.label)
-      }
-
-      FlexBox(direction: .column, spacing: 6) {
-        Text("Suggested action", style: .meta, color: .secondary)
-        Text(email.suggestedAction, style: .body)
+    return FlexBox(direction: .column, spacing: 12) {
+      FlexBox(direction: .column, spacing: 8) {
+        Text("Frame question", style: .heading)
+        Text(status, style: .body)
+        Text("Zoom \(zoomLabel) selected. Center the question, then capture.", style: .meta, color: .secondary)
       }
       .padding(24)
       .background(.card)
 
       FlexBox(direction: .row, spacing: 8, alignment: .center, crossAlignment: .center, wrap: true) {
-        Button(label: "Summarize", onClick: onSummarize)
-        Button(label: "Reply", onClick: onReply)
-        Button(label: "Later", onClick: onLater)
-        Button(label: "Ignore", onClick: onIgnore)
-        Button(label: "Next", iconName: .triangleRightVerticalLine, onClick: onNext)
+        Button(label: "1x", style: zoom == 1 ? .primary : .outline, onClick: onZoom1x)
+        Button(label: "2x", style: zoom == 2 ? .primary : .outline, onClick: onZoom2x)
+        Button(label: "3x", style: zoom == 3 ? .primary : .outline, onClick: onZoom3x)
+        Button(label: "Capture", style: .primary, onClick: onCapture)
       }
     }
   }
 
-  static func summaryCard(
-    email: InboxEmail,
-    onBack: @escaping @Sendable () -> Void,
-    onReply: @escaping @Sendable () -> Void
-  ) -> FlexBox {
-    FlexBox(direction: .column, spacing: 12) {
-      FlexBox(direction: .column, spacing: 8) {
-        Text("Thread summary", style: .meta, color: .secondary)
-        Text(email.threadSummary, style: .body)
-      }
-      .padding(24)
-      .background(.card)
-
-      FlexBox(direction: .column, spacing: 8) {
-        Text("Action items", style: .meta, color: .secondary)
-        if email.actionItems.isEmpty {
-          Text("No action needed.", style: .body)
-        } else {
-          for item in email.actionItems {
-            Text("- \(item)", style: .body)
-          }
-        }
-      }
-      .padding(24)
-      .background(.card)
-
-      FlexBox(direction: .row, spacing: 8, alignment: .center, crossAlignment: .center) {
-        Button(label: "Back", iconName: .triangleLeftVerticalLine, onClick: onBack)
-        Button(label: "Reply", onClick: onReply)
-      }
-    }
-  }
-
-  static func draftPreview(
-    email: InboxEmail,
-    draft: DraftPreview,
-    onSave: @escaping @Sendable () -> Void,
-    onWarmer: @escaping @Sendable () -> Void,
-    onShorter: @escaping @Sendable () -> Void,
-    onBack: @escaping @Sendable () -> Void
-  ) -> FlexBox {
-    FlexBox(direction: .column, spacing: 12) {
-      FlexBox(direction: .column, spacing: 8) {
-        Text("Draft to \(email.senderName)", style: .meta, color: .secondary)
-        Text(draft.body, style: .body)
-      }
-      .padding(24)
-      .background(.card)
-
-      if let warning = draft.warnings.first {
-        FlexBox(direction: .column, spacing: 6) {
-          Text("Check before saving", style: .meta, color: .secondary)
-          Text(warning.message, style: .body)
-        }
-        .padding(24)
-        .background(.card)
-      }
-
-      FlexBox(direction: .row, spacing: 8, alignment: .center, crossAlignment: .center, wrap: true) {
-        Button(label: "Save draft", style: .primary, iconName: .checkmark, onClick: onSave)
-        Button(label: "Warmer", onClick: onWarmer)
-        Button(label: "Shorter", onClick: onShorter)
-        Button(label: "Back", iconName: .triangleLeftVerticalLine, onClick: onBack)
-      }
-    }
-  }
-
-  static func followUps(
-    items: [FollowUpItem],
-    onBack: @escaping @Sendable () -> Void
-  ) -> FlexBox {
-    FlexBox(direction: .column, spacing: 12) {
-      FlexBox(direction: .column, spacing: 8) {
-        Text("Follow-ups", style: .heading)
-        if items.isEmpty {
-          Text("No follow-ups to track.", style: .body)
-        } else {
-          for item in items {
-            Text("\(item.label) \(item.due)", style: .body)
-          }
-        }
-      }
-      .padding(24)
-      .background(.card)
-
-      FlexBox(direction: .row, spacing: 8, alignment: .center, crossAlignment: .center) {
-        Button(label: "Back", iconName: .triangleLeftVerticalLine, onClick: onBack)
-      }
-    }
-  }
-
-  static func confirmation(
+  static func status(
     title: String,
-    message: String,
-    onBack: @escaping @Sendable () -> Void
+    message: String
   ) -> FlexBox {
     FlexBox(direction: .column, spacing: 12) {
       FlexBox(direction: .column, spacing: 8) {
@@ -166,20 +48,30 @@ enum InboxLensDisplay {
       }
       .padding(24)
       .background(.card)
-
-      FlexBox(direction: .row, spacing: 8, alignment: .center, crossAlignment: .center) {
-        Button(label: "Back to inbox", iconName: .triangleLeftVerticalLine, onClick: onBack)
-      }
     }
   }
 
-  private static func fact(label: String, value: String) -> FlexBox {
-    FlexBox(direction: .column, spacing: 4) {
-      Text(label, style: .meta, color: .secondary)
-      Text(value, style: .body)
+  static func solutionCard(
+    card: SolverDisplayCard,
+    position: String,
+    onPrevious: @escaping @Sendable () -> Void,
+    onNext: @escaping @Sendable () -> Void,
+    onRetake: @escaping @Sendable () -> Void
+  ) -> FlexBox {
+    FlexBox(direction: .column, spacing: 12) {
+      FlexBox(direction: .column, spacing: 8) {
+        Text(card.title, style: .heading)
+        Text(card.body, style: .body)
+        Text(position, style: .meta, color: .secondary)
+      }
+      .padding(24)
+      .background(.card)
+
+      FlexBox(direction: .row, spacing: 8, alignment: .center, crossAlignment: .center, wrap: true) {
+        Button(label: "Back", iconName: .triangleLeftVerticalLine, onClick: onPrevious)
+        Button(label: "Next", iconName: .triangleRightVerticalLine, onClick: onNext)
+        Button(label: "Retake", onClick: onRetake)
+      }
     }
-    .padding(18)
-    .background(.card)
-    .flexGrow(1)
   }
 }

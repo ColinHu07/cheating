@@ -1,18 +1,17 @@
-# InboxLens DAT iOS App
+# Solver DAT iOS App
 
-InboxLens is a native iOS companion app for Meta Ray-Ban Display glasses, built from the Meta Wearables Device Access Toolkit `DisplayAccess` sample structure.
+Solver is a native iOS companion app for Meta Ray-Ban Display glasses, built from the Meta Wearables Device Access Toolkit sample structure.
 
-The app keeps the sample's DAT registration, settings, update, device-selection, display-session, and pending-send patterns. The original car-maintenance sample has been replaced with a glasses-first email decision flow.
+The app keeps DAT registration, settings, update checks, device selection, display sessions, and now adds glasses camera capture for a study/accessibility question-solver flow.
 
 ## Features
 
 - Register and connect Meta display glasses through DAT
-- Send unread email triage cards to the glasses
-- Show concise summaries, asks, deadlines, urgency, and suggested actions
-- Draft preview-only replies with safety warnings
-- Save drafts without sending
-- Show follow-ups and later/ignore decisions
-- Run entirely with mock email data while Gmail/backend wiring is developed
+- Start a glasses camera stream with `MWDATCamera`
+- Capture a JPEG photo from the glasses
+- Upload the image to the local Next backend at `/api/v1/solve-snapshot`
+- Render Answer, Why, and Steps cards on the phone and glasses
+- Ask for recapture when the image is blurry, too small, dark, or cut off
 
 ## Project
 
@@ -30,20 +29,22 @@ InboxLens
 
 ## Running
 
-1. Open `InboxLens.xcodeproj` in Xcode.
-2. Set your signing team and bundle identifier.
-3. Turn on Developer Mode in the Meta AI app.
-4. Run the app on a physical iPhone.
-5. Open Settings, register/connect the glasses, then return to Inbox.
-6. Tap the glasses button or "Send to Glasses" on an email card.
+1. In the repo root, create `.env.local` with `GEMINI_API_KEY` and `GEMINI_MODEL=gemini-3.5-flash`.
+2. Start the backend with `npm run dev`.
+3. Copy the Network URL printed by Next.js, for example `http://192.168.1.110:3000`.
+4. Open the Xcode project.
+5. Set your signing team and run on a physical iPhone.
+6. In the Solver tab, paste the Network URL into Local backend.
+7. Open Settings, register/connect the glasses, then return to Solver.
+8. Tap Start glasses, frame a question, then capture.
 
 ## DAT Notes
 
 The app uses:
 
-- `MWDATCore` for registration, device state, and sessions
-- `MWDATDisplay` for glasses display views
+- `MWDATCore` for registration, permissions, device state, and sessions
+- `MWDATDisplay` for glasses display cards
+- `MWDATCamera` for streaming and `capturePhoto(format: .jpeg)`
 - `AutoDeviceSelector` filtered to devices that support display
-- The sample's pending-action flow so tapping send can start the display session first
 
-`Info.plist` is configured with the `inboxlens://` callback URL scheme and DAT keys inherited from the sample.
+`Info.plist` still uses the `inboxlens://` callback URL scheme inherited from the original scaffold. The visible app name is Solver.

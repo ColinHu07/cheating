@@ -6,14 +6,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//
-// DisplayViewModel.swift
-//
-// Manages the DAT display session lifecycle and sends InboxLens display
-// screens. This keeps the DisplayAccess sample's pending-action pattern so
-// the first triage card is queued while a display session starts.
-//
-
+import MWDATCamera
 import MWDATCore
 import MWDATDisplay
 import Observation
@@ -21,187 +14,213 @@ import SwiftUI
 
 @Observable
 @MainActor
-class DisplayViewModel {
+final class SolverViewModel {
+  var backendURLString: String
+  var phase: SolverPhase = .idle
   var isConnected: Bool = false
   var isSending: Bool = false
-  var errorMessage: String?
+  var isStreaming: Bool = false
+  var isCapturingPhoto: Bool = false
   var requiresDATAppUpdate: Bool = false
   var didFailToStartSession: Bool = false
+  var errorMessage: String?
+
+  var currentVideoFrame: UIImage?
+  var lastCapturedImage: UIImage?
+  var previewZoom: Double = 1
+  var latestResponse: SolveSnapshotResponse?
+  var selectedCardIndex: Int = 0
+
+  var displayCards: [SolverDisplayCard] {
+    latestResponse?.displayCards ?? []
+  }
+
+  var currentCard: SolverDisplayCard? {
+    guard displayCards.indices.contains(selectedCardIndex) else { return displayCards.first }
+    return displayCards[selectedCardIndex]
+  }
+
+  var hasResult: Bool {
+    !displayCards.isEmpty
+  }
 
   @ObservationIgnored private let wearables: WearablesInterface
-  @ObservationIgnored private let inboxStore: InboxLensStore
   @ObservationIgnored private var deviceSelector: AutoDeviceSelector
   @ObservationIgnored private var deviceSession: DeviceSession?
   @ObservationIgnored private var display: Display?
-  @ObservationIgnored private var stateListenerToken: AnyListenerToken?
+  @ObservationIgnored private var stream: MWDATCamera.Stream?
+
   @ObservationIgnored private var coreStateTask: Task<Void, Never>?
   @ObservationIgnored private var sessionErrorTask: Task<Void, Never>?
   @ObservationIgnored private var registrationTask: Task<Void, Never>?
   @ObservationIgnored private var displayStateTask: Task<Void, Never>?
   @ObservationIgnored private var displayStateContinuation: AsyncStream<DisplayState>.Continuation?
-  @ObservationIgnored private var pendingAction: (() async -> Void)?
+  @ObservationIgnored private var displayStateListenerToken: AnyListenerToken?
+  @ObservationIgnored private var streamStateListenerToken: AnyListenerToken?
+  @ObservationIgnored private var videoFrameListenerToken: AnyListenerToken?
+  @ObservationIgnored private var photoDataListenerToken: AnyListenerToken?
+  @ObservationIgnored private var streamErrorListenerToken: AnyListenerToken?
+  @ObservationIgnored private var pendingDisplaySend: (() async -> Void)?
+  @ObservationIgnored private var pendingCaptureZoom: Double = 1
 
-  init(wearables: WearablesInterface, inboxStore: InboxLensStore) {
+  init(wearables: WearablesInterface) {
     self.wearables = wearables
-    self.inboxStore = inboxStore
     self.deviceSelector = AutoDeviceSelector(wearables: wearables, filter: { $0.supportsDisplay() })
+    self.backendURLString = UserDefaults.standard.string(forKey: Self.backendURLDefaultsKey) ?? Self.defaultBackendURL
     observeRegistration()
   }
 
   isolated deinit {
-    stateListenerToken = nil
+    clearDisplayListeners()
+    clearStreamListeners()
     coreStateTask?.cancel()
     sessionErrorTask?.cancel()
     registrationTask?.cancel()
     displayStateTask?.cancel()
+    deviceSession?.stop()
   }
 
-  // MARK: - InboxLens display actions
-
-  func sendCurrentTriage() async {
-    guard let email = inboxStore.selectedEmail else { return }
-    await sendTriage(email)
+  func updateBackendURL(_ value: String) {
+    backendURLString = value
+    UserDefaults.standard.set(value, forKey: Self.backendURLDefaultsKey)
   }
 
-  func sendTriage(_ email: InboxEmail) async {
-    await send(
-      InboxLensDisplay.triageCard(
-        email: email,
-        onSummarize: { [weak self] in
-          Task { @MainActor in
-            await self?.sendSummary(email)
-          }
-        },
-        onReply: { [weak self] in
-          Task { @MainActor in
-            await self?.sendDraft(for: email)
-          }
-        },
-        onLater: { [weak self] in
-          Task { @MainActor in
-            guard let self else { return }
-            self.inboxStore.markLater(email)
-            await self.sendConfirmation(
-              title: "Saved for later",
-              message: "\(email.senderName)'s thread is in your later queue."
-            )
-          }
-        },
-        onIgnore: { [weak self] in
-          Task { @MainActor in
-            guard let self else { return }
-            self.inboxStore.markIgnored(email)
-            if let next = self.inboxStore.selectNext(after: email) {
-              await self.sendTriage(next)
-            } else {
-              await self.sendConfirmation(
-                title: "Inbox clear",
-                message: "No more active triage cards."
-              )
-            }
-          }
-        },
-        onNext: { [weak self] in
-          Task { @MainActor in
-            guard let self else { return }
-            if let next = self.inboxStore.selectNext(after: email) {
-              await self.sendTriage(next)
-            }
-          }
-        }
-      )
-    )
+  func setPreviewZoom(_ zoom: Double) {
+    previewZoom = min(max(zoom, 1), 3)
   }
 
-  func sendSummary(_ email: InboxEmail) async {
-    await send(
-      InboxLensDisplay.summaryCard(
-        email: email,
-        onBack: { [weak self] in
-          Task { @MainActor in
-            await self?.sendTriage(email)
-          }
-        },
-        onReply: { [weak self] in
-          Task { @MainActor in
-            await self?.sendDraft(for: email)
-          }
-        }
-      )
-    )
+  func selectDisplayZoom(_ zoom: Double) async {
+    setPreviewZoom(zoom)
+    await sendFrameQuestionCard()
   }
 
-  func sendDraft(for email: InboxEmail) async {
-    let draft = inboxStore.generateDraft(for: email)
-    await sendDraftPreview(email: email, draft: draft)
+  func startSolverSession() async {
+    phase = .connecting
+    errorMessage = nil
+    didFailToStartSession = false
+
+    guard await ensureCameraPermission() else {
+      return
+    }
+
+    if let session = deviceSession, session.state == .started {
+      await setupCapabilities(on: session)
+      await sendFrameQuestionCard()
+      return
+    }
+
+    do {
+      let session = try wearables.createSession(deviceSelector: deviceSelector)
+      deviceSession = session
+      observeDeviceSession(session)
+      try session.start()
+    } catch DeviceSessionError.datAppOnTheGlassesUpdateRequired {
+      requiresDATAppUpdate = true
+      didFailToStartSession = true
+      showError(DeviceSessionError.datAppOnTheGlassesUpdateRequired.localizedDescription)
+    } catch {
+      requiresDATAppUpdate = false
+      didFailToStartSession = true
+      showError("Failed to start glasses session: \(error.localizedDescription)")
+    }
   }
 
-  func sendDraftPreview(email: InboxEmail, draft: DraftPreview) async {
-    await send(
-      InboxLensDisplay.draftPreview(
-        email: email,
-        draft: draft,
-        onSave: { [weak self] in
-          Task { @MainActor in
-            guard let self else { return }
-            self.inboxStore.saveDraft(draft, for: email)
-            await self.sendConfirmation(
-              title: "Draft saved",
-              message: "A Gmail draft is ready for \(email.senderName). Nothing was sent."
-            )
-          }
-        },
-        onWarmer: { [weak self] in
-          Task { @MainActor in
-            guard let self else { return }
-            let revised = self.inboxStore.refineDraft(draft, for: email, refinement: .warmer)
-            await self.sendDraftPreview(email: email, draft: revised)
-          }
-        },
-        onShorter: { [weak self] in
-          Task { @MainActor in
-            guard let self else { return }
-            let revised = self.inboxStore.refineDraft(draft, for: email, refinement: .shorter)
-            await self.sendDraftPreview(email: email, draft: revised)
-          }
-        },
-        onBack: { [weak self] in
-          Task { @MainActor in
-            await self?.sendTriage(email)
-          }
-        }
-      )
-    )
+  private func ensureCameraPermission() async -> Bool {
+    do {
+      let currentStatus = try await wearables.checkPermissionStatus(.camera)
+      if currentStatus == .granted {
+        return true
+      }
+
+      let requestedStatus = try await wearables.requestPermission(.camera)
+      guard requestedStatus == .granted else {
+        showError("Camera permission is \(String(describing: requestedStatus)). Open Meta AI and allow camera access for Solver, then try again.")
+        return false
+      }
+
+      return true
+    } catch {
+      showError("Camera permission failed before the glasses session started. Open Meta AI, confirm Solver is registered, allow camera access, then try again. \(error)")
+      return false
+    }
   }
 
-  func sendFollowUps() async {
-    await send(
-      InboxLensDisplay.followUps(
-        items: inboxStore.followUps,
-        onBack: { [weak self] in
-          Task { @MainActor in
-            await self?.sendCurrentTriage()
-          }
-        }
-      )
-    )
+  func captureFromGlasses() async {
+    errorMessage = nil
+
+    if stream == nil || !isStreaming {
+      await startSolverSession()
+      guard stream != nil else { return }
+    }
+
+    phase = .capturing
+    isCapturingPhoto = true
+    pendingCaptureZoom = previewZoom
+    await sendStatus(title: "Reading...", message: "Hold still while I capture the question.")
+
+    let didStartPhotoCapture = stream?.capturePhoto(format: .jpeg) ?? false
+    if !didStartPhotoCapture {
+      isCapturingPhoto = false
+      if let preview = currentVideoFrame?.solverCenterCropped(zoom: pendingCaptureZoom),
+        let fallback = preview.jpegData(compressionQuality: 0.84)
+      {
+        await solveSnapshot(jpegData: fallback, preview: preview)
+      } else {
+        showError("No camera frame is ready yet. Move closer and try again.")
+        await sendFrameQuestionCard()
+      }
+    }
   }
 
-  private func sendConfirmation(title: String, message: String) async {
-    await send(
-      InboxLensDisplay.confirmation(
-        title: title,
-        message: message,
-        onBack: { [weak self] in
-          Task { @MainActor in
-            await self?.sendCurrentTriage()
-          }
-        }
-      )
-    )
+  func retake() async {
+    latestResponse = nil
+    selectedCardIndex = 0
+    lastCapturedImage = nil
+    await sendFrameQuestionCard()
   }
 
-  // MARK: - Registration Observation
+  func showPreviousCard() async {
+    guard !displayCards.isEmpty else { return }
+    selectedCardIndex = max(0, selectedCardIndex - 1)
+    await sendCurrentSolutionCard()
+  }
+
+  func showNextCard() async {
+    guard !displayCards.isEmpty else { return }
+    selectedCardIndex = min(displayCards.count - 1, selectedCardIndex + 1)
+    await sendCurrentSolutionCard()
+  }
+
+  func showCard(at index: Int) async {
+    guard displayCards.indices.contains(index) else { return }
+    selectedCardIndex = index
+    await sendCurrentSolutionCard()
+  }
+
+  func clearSessionStartFailure() {
+    didFailToStartSession = false
+  }
+
+  func detach() async {
+    clearDisplayListeners()
+    clearStreamListeners()
+    displayStateTask?.cancel()
+    displayStateTask = nil
+    coreStateTask?.cancel()
+    coreStateTask = nil
+    sessionErrorTask?.cancel()
+    sessionErrorTask = nil
+    await stream?.stop()
+    stream = nil
+    await display?.stop()
+    display = nil
+    deviceSession?.stop()
+    deviceSession = nil
+    isConnected = false
+    isStreaming = false
+    currentVideoFrame = nil
+    phase = .idle
+  }
 
   private func observeRegistration() {
     registrationTask = Task { [weak self] in
@@ -209,111 +228,70 @@ class DisplayViewModel {
       for await state in wearables.registrationStateStream() {
         guard let self, !Task.isCancelled else { return }
         if state == .available || state == .unavailable {
-          await self.resetDisplaySession()
+          await self.detach()
+          self.deviceSelector = AutoDeviceSelector(wearables: self.wearables, filter: { $0.supportsDisplay() })
         }
       }
     }
   }
 
-  private func resetDisplaySession() async {
-    await detachFromDisplay()
-    deviceSelector = AutoDeviceSelector(wearables: wearables, filter: { $0.supportsDisplay() })
+  private func observeDeviceSession(_ session: DeviceSession) {
+    coreStateTask?.cancel()
+    sessionErrorTask?.cancel()
+
+    let stateStream = session.stateStream()
+    let errorStream = session.errorStream()
+
+    coreStateTask = Task { [weak self] in
+      for await sessionState in stateStream {
+        guard let self, !Task.isCancelled else { return }
+        switch sessionState {
+        case .started:
+          self.requiresDATAppUpdate = false
+          self.didFailToStartSession = false
+          await self.setupCapabilities(on: session)
+          await self.sendFrameQuestionCard()
+        case .stopping, .stopped:
+          self.isConnected = false
+          self.isStreaming = false
+          self.display = nil
+          self.stream = nil
+        case .starting, .idle, .paused:
+          break
+        @unknown default:
+          break
+        }
+      }
+    }
+
+    sessionErrorTask = Task { [weak self] in
+      for await error in errorStream {
+        guard let self, !Task.isCancelled else { return }
+        self.requiresDATAppUpdate = error == .datAppOnTheGlassesUpdateRequired
+        self.didFailToStartSession = true
+        self.showError(error.localizedDescription)
+      }
+    }
   }
 
-  // MARK: - Public display API
-
-  func send(_ view: some DisplayableView) async {
-    if let display, isConnected {
-      await doSend(view, on: display)
-      return
-    }
-
-    let sendableView = view
-    pendingAction = { [weak self] in
-      guard let self, let cap = self.display else { return }
-      await self.doSend(sendableView, on: cap)
-    }
-
+  private func setupCapabilities(on session: DeviceSession) async {
     if display == nil {
-      await attachToDisplay()
+      await setupDisplay(on: session)
+    }
+
+    if stream == nil {
+      await setupCameraStream(on: session)
     }
   }
 
-  private func doSend(_ view: some DisplayableView, on capability: Display) async {
-    isSending = true
-    defer { isSending = false }
-
+  private func setupDisplay(on session: DeviceSession) async {
     do {
-      try await capability.send(view)
-    } catch {
-      let message = (error as? DisplayError)?.description ?? error.localizedDescription
-      errorMessage = message
-    }
-  }
-
-  // MARK: - Session Management
-
-  func attachToDisplay() async {
-    guard display == nil else { return }
-
-    didFailToStartSession = false
-
-    do {
-      let devSession = try wearables.createSession(deviceSelector: deviceSelector)
-      deviceSession = devSession
-
-      let stateStream = devSession.stateStream()
-      let errorStream = devSession.errorStream()
-      coreStateTask = Task { [weak self] in
-        for await sessionState in stateStream {
-          guard let self, !Task.isCancelled else { return }
-          switch sessionState {
-          case .started:
-            self.requiresDATAppUpdate = false
-            self.didFailToStartSession = false
-            await self.setupDisplay(on: devSession)
-          case .stopping, .stopped:
-            self.isConnected = false
-            self.display = nil
-          case .starting, .idle, .paused:
-            break
-          @unknown default:
-            break
-          }
-        }
-      }
-      sessionErrorTask = Task { [weak self] in
-        for await error in errorStream {
-          guard let self, !Task.isCancelled else { return }
-          self.handleSessionError(error)
-        }
-      }
-
-      try devSession.start()
-    } catch DeviceSessionError.datAppOnTheGlassesUpdateRequired {
-      requiresDATAppUpdate = true
-      didFailToStartSession = true
-      errorMessage = DeviceSessionError.datAppOnTheGlassesUpdateRequired.localizedDescription
-    } catch {
-      requiresDATAppUpdate = false
-      didFailToStartSession = true
-      errorMessage = "Failed to create session: \(error.localizedDescription)"
-    }
-  }
-
-  func clearSessionStartFailure() {
-    didFailToStartSession = false
-  }
-
-  private func setupDisplay(on devSession: DeviceSession) async {
-    guard display == nil else { return }
-
-    do {
-      let capability = try devSession.addDisplay()
+      let capability = try session.addDisplay()
+      display = capability
 
       let (stateStream, continuation) = AsyncStream.makeStream(of: DisplayState.self)
       displayStateContinuation = continuation
-      stateListenerToken = capability.statePublisher.listen { state in
+      displayStateListenerToken = capability.statePublisher.listen { state in
         continuation.yield(state)
       }
 
@@ -321,57 +299,285 @@ class DisplayViewModel {
         for await state in stateStream {
           guard let self, !Task.isCancelled else { return }
           switch state {
-          case .starting:
-            break
           case .started:
             self.isConnected = true
-            if let action = self.pendingAction {
-              self.pendingAction = nil
-              await action()
+            if let pending = self.pendingDisplaySend {
+              self.pendingDisplaySend = nil
+              await pending()
             }
-          case .stopping:
+          case .stopping, .stopped:
             self.isConnected = false
-          case .stopped:
-            self.isConnected = false
-            self.stateListenerToken = nil
-            self.displayStateContinuation?.finish()
-            self.displayStateContinuation = nil
-            self.display = nil
-            self.coreStateTask?.cancel()
-            self.coreStateTask = nil
-            self.deviceSession?.stop()
-            self.deviceSession = nil
+          case .starting:
+            break
           }
         }
       }
 
       await capability.start()
-      display = capability
+      if capability.state == .started {
+        isConnected = true
+        if let pending = pendingDisplaySend {
+          pendingDisplaySend = nil
+          await pending()
+        }
+      }
     } catch {
-      errorMessage = "Failed to start display: \(error.localizedDescription)"
+      showError("Failed to start display: \(error.localizedDescription)")
     }
   }
 
-  func detachFromDisplay() async {
-    stateListenerToken = nil
-    displayStateContinuation?.finish()
-    displayStateContinuation = nil
-    displayStateTask?.cancel()
-    displayStateTask = nil
-    await display?.stop()
-    display = nil
-    coreStateTask?.cancel()
-    coreStateTask = nil
-    sessionErrorTask?.cancel()
-    sessionErrorTask = nil
-    deviceSession?.stop()
-    deviceSession = nil
-    isConnected = false
+  private func setupCameraStream(on session: DeviceSession) async {
+    let config = StreamConfiguration(
+      videoCodec: VideoCodec.raw,
+      resolution: StreamingResolution.low,
+      frameRate: 24
+    )
+
+    do {
+      guard let newStream = try session.addStream(config: config) else {
+        showError("Could not create camera stream.")
+        return
+      }
+
+      stream = newStream
+      setupStreamListeners(for: newStream)
+      await newStream.start()
+    } catch {
+      showError("Failed to start camera stream: \(error.localizedDescription)")
+    }
   }
 
-  private func handleSessionError(_ error: DeviceSessionError) {
-    requiresDATAppUpdate = error == .datAppOnTheGlassesUpdateRequired
-    didFailToStartSession = true
-    errorMessage = error.localizedDescription
+  private func setupStreamListeners(for stream: MWDATCamera.Stream) {
+    streamStateListenerToken = stream.statePublisher.listen { [weak self] state in
+      Task { @MainActor in self?.handleStreamState(state) }
+    }
+
+    videoFrameListenerToken = stream.videoFramePublisher.listen { [weak self] frame in
+      Task { @MainActor in
+        self?.currentVideoFrame = frame.makeUIImage()
+      }
+    }
+
+    photoDataListenerToken = stream.photoDataPublisher.listen { [weak self] photoData in
+      Task { @MainActor in
+        await self?.handlePhotoData(photoData)
+      }
+    }
+
+    streamErrorListenerToken = stream.errorPublisher.listen { [weak self] error in
+      Task { @MainActor in
+        self?.showError(error.localizedDescription)
+      }
+    }
+  }
+
+  private func handleStreamState(_ state: StreamState) {
+    switch state {
+    case .streaming:
+      isStreaming = true
+      if phase == .connecting || phase == .idle {
+        phase = .framing
+      }
+    case .stopping, .stopped:
+      isStreaming = false
+    case .waitingForDevice, .starting, .paused:
+      isStreaming = false
+    }
+  }
+
+  private func handlePhotoData(_ photoData: PhotoData) async {
+    isCapturingPhoto = false
+    guard let image = UIImage(data: photoData.data) else {
+      await solveSnapshot(jpegData: photoData.data, preview: nil)
+      return
+    }
+
+    let preview = image.solverCenterCropped(zoom: pendingCaptureZoom)
+    let jpegData = preview.jpegData(compressionQuality: 0.9) ?? photoData.data
+    await solveSnapshot(jpegData: jpegData, preview: preview)
+  }
+
+  private func solveSnapshot(jpegData: Data, preview: UIImage?) async {
+    guard let baseURL = normalizedBackendURL() else {
+      showError(SolverAPIError.invalidBaseURL.localizedDescription)
+      return
+    }
+
+    lastCapturedImage = preview
+    phase = .uploading
+    await sendStatus(title: "Solving...", message: "Gemini is reading the question.")
+
+    do {
+      let response = try await SolverAPIClient(baseURL: baseURL).solveSnapshot(jpegData: jpegData)
+      latestResponse = response
+      selectedCardIndex = 0
+
+      switch response.status {
+      case .solved:
+        phase = .solved
+      case .recaptureNeeded:
+        phase = .recaptureNeeded
+      case .blocked:
+        phase = .blocked
+      case .error:
+        phase = .error
+      }
+
+      await sendCurrentSolutionCard()
+    } catch {
+      showError(error.localizedDescription)
+      await sendStatus(title: "Could not solve", message: "Check backend, then center the full question and retake.")
+    }
+  }
+
+  private func sendFrameQuestionCard() async {
+    phase = .framing
+    await send(
+      SolverDisplay.frameQuestion(
+        status: isStreaming ? "Camera is ready." : "Starting glasses camera...",
+        zoom: previewZoom,
+        onZoom1x: { [weak self] in
+          Task { @MainActor in
+            await self?.selectDisplayZoom(1)
+          }
+        },
+        onZoom2x: { [weak self] in
+          Task { @MainActor in
+            await self?.selectDisplayZoom(2)
+          }
+        },
+        onZoom3x: { [weak self] in
+          Task { @MainActor in
+            await self?.selectDisplayZoom(3)
+          }
+        },
+        onCapture: { [weak self] in
+          Task { @MainActor in
+            await self?.captureFromGlasses()
+          }
+        }
+      )
+    )
+  }
+
+  private func sendStatus(title: String, message: String) async {
+    await send(SolverDisplay.status(title: title, message: message))
+  }
+
+  private func sendCurrentSolutionCard() async {
+    guard let card = currentCard else {
+      await sendStatus(title: "Try again", message: "No display cards were returned.")
+      return
+    }
+
+    await send(
+      SolverDisplay.solutionCard(
+        card: card,
+        position: "\(selectedCardIndex + 1) / \(displayCards.count)",
+        onPrevious: { [weak self] in
+          Task { @MainActor in
+            await self?.showPreviousCard()
+          }
+        },
+        onNext: { [weak self] in
+          Task { @MainActor in
+            await self?.showNextCard()
+          }
+        },
+        onRetake: { [weak self] in
+          Task { @MainActor in
+            await self?.retake()
+          }
+        }
+      )
+    )
+  }
+
+  private func send(_ view: some DisplayableView) async {
+    guard let display, isConnected else {
+      let sendableView = view
+      pendingDisplaySend = { [weak self] in
+        guard let self, let display = self.display else { return }
+        await self.doSend(sendableView, on: display)
+      }
+      return
+    }
+
+    await doSend(view, on: display)
+  }
+
+  private func doSend(_ view: some DisplayableView, on display: Display) async {
+    isSending = true
+    defer { isSending = false }
+
+    do {
+      try await display.send(view)
+    } catch {
+      showError((error as? DisplayError)?.description ?? error.localizedDescription)
+    }
+  }
+
+  private func clearDisplayListeners() {
+    displayStateListenerToken = nil
+    displayStateContinuation?.finish()
+    displayStateContinuation = nil
+  }
+
+  private func clearStreamListeners() {
+    streamStateListenerToken = nil
+    videoFrameListenerToken = nil
+    photoDataListenerToken = nil
+    streamErrorListenerToken = nil
+  }
+
+  private func normalizedBackendURL() -> URL? {
+    let trimmed = backendURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let withScheme = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
+    return URL(string: withScheme)
+  }
+
+  private func showError(_ message: String) {
+    errorMessage = message
+    phase = .error
+  }
+
+  private static let backendURLDefaultsKey = "solverBackendURL"
+  private static let defaultBackendURL = "http://192.168.1.110:3000"
+}
+
+private extension UIImage {
+  func solverCenterCropped(zoom: Double) -> UIImage {
+    let clampedZoom = min(max(zoom, 1), 3)
+    let normalized = solverNormalizedForCropping()
+    guard clampedZoom > 1.01, let cgImage = normalized.cgImage else {
+      return normalized
+    }
+
+    let width = CGFloat(cgImage.width)
+    let height = CGFloat(cgImage.height)
+    let cropWidth = width / CGFloat(clampedZoom)
+    let cropHeight = height / CGFloat(clampedZoom)
+    let cropRect = CGRect(
+      x: (width - cropWidth) / 2,
+      y: (height - cropHeight) / 2,
+      width: cropWidth,
+      height: cropHeight
+    ).integral
+
+    guard let cropped = cgImage.cropping(to: cropRect) else {
+      return normalized
+    }
+
+    return UIImage(cgImage: cropped, scale: normalized.scale, orientation: .up)
+  }
+
+  private func solverNormalizedForCropping() -> UIImage {
+    guard imageOrientation != .up else { return self }
+
+    let renderer = UIGraphicsImageRenderer(size: size)
+    return renderer.image { _ in
+      draw(in: CGRect(origin: .zero, size: size))
+    }
   }
 }

@@ -40,6 +40,7 @@ interface StatusState {
   configured: boolean;
   connected: boolean;
   openaiConfigured: boolean;
+  geminiConfigured: boolean;
 }
 
 interface LocalStatus {
@@ -68,7 +69,12 @@ export function InboxLensApp({ glassesOnly = false }: { glassesOnly?: boolean })
   const [mode, setMode] = useState<ViewMode>("triage");
   const [feedNote, setFeedNote] = useState("");
   const [feedSource, setFeedSource] = useState<"mock" | "gmail">("mock");
-  const [status, setStatus] = useState<StatusState>({ configured: false, connected: false, openaiConfigured: false });
+  const [status, setStatus] = useState<StatusState>({
+    configured: false,
+    connected: false,
+    openaiConfigured: false,
+    geminiConfigured: false
+  });
   const [localStatus, setLocalStatus] = useState<LocalStatus>({});
   const [instruction, setInstruction] = useState("Tell them I can review it and send notes tomorrow morning.");
   const [tone, setTone] = useState<DraftTone>("warm");
@@ -315,6 +321,7 @@ export function InboxLensApp({ glassesOnly = false }: { glassesOnly?: boolean })
         <div className="topActions">
           <StatusPill label={feedSource === "gmail" ? "Gmail" : "Mock"} active={feedSource === "gmail"} />
           <StatusPill label={status.openaiConfigured ? "OpenAI" : "Local AI"} active={status.openaiConfigured} />
+          <StatusPill label={status.geminiConfigured ? "Gemini" : "No Gemini"} active={status.geminiConfigured} />
           {status.connected ? (
             <button className="iconTextButton" type="button" onClick={() => void loadEmails(false)}>
               <RefreshCw size={16} aria-hidden />

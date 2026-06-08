@@ -6,63 +6,44 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-//
-// InboxLensApp.swift
-//
-// Native InboxLens companion app built on the DisplayAccess DAT sample
-// structure. It keeps DAT registration/session handling and replaces the
-// sample content with glasses-first email triage, summaries, and draft flows.
-//
-
 import MWDATCore
 import SwiftUI
 
 private enum AppTab: Hashable {
-  case inbox
+  case solver
   case settings
 }
 
 @main
 struct InboxLensApp: App {
-  @State private var inboxStore: InboxLensStore
   @State private var wearablesViewModel: WearablesViewModel
-  @State private var displayViewModel: DisplayViewModel
-  @State private var selectedTab: AppTab = .inbox
+  @State private var solverViewModel: SolverViewModel
+  @State private var selectedTab: AppTab = .solver
 
   init() {
     do {
       try Wearables.configure()
     } catch {
       #if DEBUG
-      NSLog("[InboxLens] Failed to configure Wearables SDK: \(error)")
+      NSLog("[QuestionSolver] Failed to configure Wearables SDK: \(error)")
       #endif
     }
 
     let wearables = Wearables.shared
-    let inboxStore = InboxLensStore()
-    self._inboxStore = State(wrappedValue: inboxStore)
     self._wearablesViewModel = State(wrappedValue: WearablesViewModel(wearables: wearables))
-    self._displayViewModel = State(
-      wrappedValue: DisplayViewModel(
-        wearables: wearables,
-        inboxStore: inboxStore
-      )
-    )
+    self._solverViewModel = State(wrappedValue: SolverViewModel(wearables: wearables))
   }
 
   var body: some Scene {
     WindowGroup {
       TabView(selection: $selectedTab) {
         NavigationStack {
-          InboxView(
-            store: inboxStore,
-            displayViewModel: displayViewModel
-          )
+          SolverView(solver: solverViewModel)
         }
         .tabItem {
-          Label("Inbox", systemImage: "tray.full")
+          Label("Solver", systemImage: "sparkles")
         }
-        .tag(AppTab.inbox)
+        .tag(AppTab.solver)
 
         NavigationStack {
           SettingsView(
@@ -70,7 +51,7 @@ struct InboxLensApp: App {
               registrationState: wearablesViewModel.registrationState,
               deviceItemStates: wearablesViewModel.deviceItemStates,
               requiresFirmwareUpdate: wearablesViewModel.requiresFirmwareUpdate,
-              requiresDATAppUpdate: displayViewModel.requiresDATAppUpdate,
+              requiresDATAppUpdate: solverViewModel.requiresDATAppUpdate,
               connectGlasses: {
                 Task {
                   await wearablesViewModel.connectGlasses()
@@ -95,10 +76,10 @@ struct InboxLensApp: App {
         }
         .tag(AppTab.settings)
       }
-      .onChange(of: displayViewModel.didFailToStartSession) { _, didFailToStartSession in
+      .onChange(of: solverViewModel.didFailToStartSession) { _, didFailToStartSession in
         if didFailToStartSession {
           selectedTab = .settings
-          displayViewModel.clearSessionStartFailure()
+          solverViewModel.clearSessionStartFailure()
         }
       }
       .alert("Glasses Error", isPresented: $wearablesViewModel.showError) {
@@ -106,8 +87,24 @@ struct InboxLensApp: App {
       } message: {
         Text(wearablesViewModel.errorMessage)
       }
+      .alert("Solver Error", isPresented: solverErrorBinding) {
+        SwiftUI.Button("OK") { solverViewModel.errorMessage = nil }
+      } message: {
+        Text(solverViewModel.errorMessage ?? "")
+      }
 
       RegistrationView(viewModel: wearablesViewModel)
     }
+  }
+
+  private var solverErrorBinding: Binding<Bool> {
+    Binding(
+      get: { solverViewModel.errorMessage != nil },
+      set: { isPresented in
+        if !isPresented {
+          solverViewModel.errorMessage = nil
+        }
+      }
+    )
   }
 }

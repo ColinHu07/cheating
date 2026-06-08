@@ -10,3 +10,5 @@ playwright-report
 test-results
 *.tsbuildinfo
 .git.invalid-backup-*
+xcuserdata/
+*.xcuserstate
